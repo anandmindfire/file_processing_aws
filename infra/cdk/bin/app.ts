@@ -15,8 +15,13 @@ import { PlatformStack } from "../lib/platform-stack";
  */
 const app = new cdk.App();
 
+const local = String(app.node.tryGetContext("local")) === "true" || Boolean(process.env.AWS_ENDPOINT_URL);
+
 // A concrete account/region is required for the CloudFront prefix-list lookup.
-const env = { account: process.env.CDK_DEFAULT_ACCOUNT, region: process.env.CDK_DEFAULT_REGION };
+const env = {
+  account: process.env.CDK_DEFAULT_ACCOUNT ?? (local ? "000000000000" : undefined),
+  region: process.env.CDK_DEFAULT_REGION ?? (local ? "us-east-1" : undefined),
+};
 const prefix: string = app.node.tryGetContext("prefix") ?? "fpp";
 const alertEmail: string | undefined = app.node.tryGetContext("alertEmail");
 const imageTag: string = app.node.tryGetContext("imageTag") ?? "latest";
@@ -31,6 +36,7 @@ const platform = new PlatformStack(app, "FppPlatform", {
   alertEmail,
   imageTag,
   singleAzEndpoints,
+  local,
   apiRepository: foundation.apiRepository,
   workerRepository: foundation.workerRepository,
 });

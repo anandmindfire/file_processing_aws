@@ -2,8 +2,9 @@
 
 Locally, the AWS services run inside **Floci** (`floci/floci:2.7.0`) on port `4566` (with the emulated ALB HTTP listener on port `80`, mapped to `4580` on localhost). Floci emulates the data plane (S3, DynamoDB, SQS, EventBridge, Lambda, Secrets Manager, CloudWatch Logs) **and** the edge/compute/network plane (ECS, ALB/ELBv2, CloudFront with OAC, and VPC security groups via `nftables`).
 
-You have two ways to run the apps locally:
-- **`npm run local:ecs`** — full AWS parity inside Floci: builds `apps/web/dist` into S3, runs `api` and `worker` as Floci ECS Fargate tasks in the emulated VPC (`FLOCI_NETWORK_SECURITY_GROUP_ENFORCEMENT_ENABLED=true`), and serves everything through CloudFront → ALB (`X-Origin-Verify`) → ECS.
+You have three ways to run the apps locally:
+- **`npm run local:cdk`** — deploys the actual CDK stacks (`CDKToolkit`, `FppFoundation`, `FppPlatform` with `-c local=true`) into Floci via CloudFormation (`BucketDeployment`, ECR repositories, VPC + `nftables` SGs, ALB, CloudFront OAC, ECS Fargate tasks, CloudWatch alarms, and SNS).
+- **`npm run local:ecs`** — fast SDK bootstrap (`local:bootstrap --ecs`): builds `apps/web/dist` into S3, runs `api` and `worker` as Floci ECS Fargate tasks in the emulated VPC (`FLOCI_NETWORK_SECURITY_GROUP_ENFORCEMENT_ENABLED=true`), and serves everything through CloudFront → ALB (`X-Origin-Verify`) → ECS.
 - **`npm run local:apps`** — fast edit loop with Docker Compose: runs `api`, `worker`, and the Vite dev server (`apps/web/src` hot reload on `:5173` proxying `/api/*` to `api:3000`).
 
 ```mermaid
@@ -67,11 +68,19 @@ npm run local:bootstrap
 | CloudFront | `fpp-local-oac`, `fpp-local-spa-rewrite` | S3 web origin (OAC) + `/api/*` ALB origin with `X-Origin-Verify` |
 | ECS & logs | `fpp-local-cluster`, `/ecs/fpp-local-*` | Fargate task definitions for `api` and `worker` (services started by `--ecs` / `local:ecs`) |
 
-**Why a script rather than `cdklocal deploy`?** Even though Floci supports VPC, ALB, CloudFront, and ECS, a plain SDK script is fast, deterministic, needs no CDK bootstrap stack locally, and lets you choose between running the apps in Floci ECS (`local:ecs`) or in Docker Compose with Vite HMR (`local:apps`).
+**Why does `local:bootstrap` still exist alongside `local:cdk`?** A plain SDK script needs no `CDKToolkit` bootstrap stack, runs in a couple of seconds, and pairs cleanly with `local:apps` (Compose + Vite HMR). When you want to test the actual CloudFormation/CDK templates locally (`BucketDeployment`, CloudWatch alarms, SNS topic, IAM roles), run `npm run local:cdk`.
 
 ## Step 4: start the apps
 
-### Option A: Floci ECS + ALB + CloudFront (full AWS parity)
+### Option A: Deploy the CDK stacks into Floci (`FppFoundation` + `FppPlatform`)
+
+```bash
+npm run local:cdk
+```
+
+This builds `apps/web/dist` and the `fpp-api` / `fpp-worker` images (tagged for Floci's ECR URI), bootstraps `aws://000000000000/us-east-1` in Floci, deploys `FppFoundation` and `FppPlatform` (`-c local=true`, writing `cdk-outputs.json`), and waits for CloudFront (`http://<dist-id>.cloudfront.localhost:4566`) to pass checks. *(Run `npm run local:down && npm run local:up` first if `local:ecs` is already occupying port `80` on Floci.)*
+
+### Option B: Floci ECS + ALB + CloudFront via `local:ecs`
 
 ```bash
 npm run local:ecs
@@ -79,7 +88,7 @@ npm run local:ecs
 
 This builds `apps/web/dist` and the `fpp-api` / `fpp-worker` images, stops any Compose app containers, runs `local:bootstrap --ecs` (uploading the web build to `fpp-local-web` and starting `fpp-local-api` and `fpp-local-worker` as Floci ECS Fargate tasks), and waits for the CloudFront dashboard URL (`http://<dist-id>.cloudfront.localhost:4566`) to pass health checks and for direct ALB access (`http://localhost:4580/api/jobs`) to return `403`.
 
-### Option B: Docker Compose + Vite HMR (fast UI iteration)
+### Option C: Docker Compose + Vite HMR (fast UI iteration)
 
 ```bash
 npm run local:apps

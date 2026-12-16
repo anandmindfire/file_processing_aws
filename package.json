@@ -19,6 +19,7 @@
     "local:bootstrap": "tsx scripts/local-bootstrap.ts",
     "local:apps": "docker compose -f infra/local/docker-compose.yml up --build api worker web",
     "local:ecs": "tsx scripts/local-ecs.ts",
+    "local:cdk": "tsx scripts/local-cdk.ts",
     "local:down": "tsx scripts/local-down.ts",
     "local:smoke": "tsx scripts/smoke-test.ts",
     "samples": "tsx scripts/make-samples.ts",

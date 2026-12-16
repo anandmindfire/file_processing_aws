@@ -13,9 +13,18 @@ if [[ "${2:-}" == "--local" ]]; then
   echo "── Floci CloudWatch Logs (ECS api/worker + ingest lambda) ──"
   JOB_ID="$JOB_ID" npx tsx -e '
     import { CloudWatchLogsClient, FilterLogEventsCommand } from "@aws-sdk/client-cloudwatch-logs";
+    import * as fs from "node:fs";
     (async () => {
       const c = new CloudWatchLogsClient({ region: "us-east-1", endpoint: process.env.AWS_ENDPOINT_URL ?? "http://localhost:4566", credentials: { accessKeyId: "test", secretAccessKey: "test" } });
-      for (const logGroupName of ["/ecs/fpp-local-api", "/ecs/fpp-local-worker", "/aws/lambda/fpp-local-ingest"]) {
+      const groups = new Set(["/ecs/fpp-local-api", "/ecs/fpp-local-worker", "/aws/lambda/fpp-local-ingest"]);
+      if (fs.existsSync("cdk-outputs.json")) {
+        const out = JSON.parse(fs.readFileSync("cdk-outputs.json", "utf8"));
+        for (const g of String(out?.FppPlatform?.LogGroups ?? "").split(",").filter(Boolean)) groups.add(g);
+        const fnLog = [...groups].find((g) => g.startsWith("FppPlatform-IngestLogs"));
+        if (!fnLog) groups.add("/aws/lambda/" + (out?.FppPlatform?.ClusterName ? "" : ""));
+      }
+      for (const logGroupName of groups) {
+        if (!logGroupName || logGroupName === "/aws/lambda/") continue;
         try {
           const res = await c.send(new FilterLogEventsCommand({ logGroupName, filterPattern: `"${process.env.JOB_ID}"` }));
           for (const e of res.events ?? []) console.log(`[${logGroupName}] ${e.message}`);

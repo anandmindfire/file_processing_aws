@@ -33,6 +33,7 @@ export interface PlatformStackProps extends cdk.StackProps {
   imageTag: string;
   alertEmail?: string;
   singleAzEndpoints: boolean;
+  local?: boolean;
   apiRepository: ecr.IRepository;
   workerRepository: ecr.IRepository;
 }
@@ -60,39 +61,46 @@ export class PlatformStack extends cdk.Stack {
     const workerSg = new ec2.SecurityGroup(this, "WorkerSg", { vpc, description: "Worker tasks: no inbound" });
     const endpointSg = new ec2.SecurityGroup(this, "EndpointSg", { vpc, description: "Interface endpoints: 443 from tasks", allowAllOutbound: false });
 
-    const cloudFrontPrefixList = ec2.PrefixList.fromLookup(this, "CloudFrontOriginFacing", {
-      prefixListName: "com.amazonaws.global.cloudfront.origin-facing",
-    });
-    albSg.addIngressRule(ec2.Peer.prefixList(cloudFrontPrefixList.prefixListId), ec2.Port.tcp(80), "CloudFront origin-facing");
+    if (props.local) {
+      albSg.addIngressRule(ec2.Peer.anyIpv4(), ec2.Port.tcp(80), "Local HTTP (X-Origin-Verify enforced)");
+      apiSg.addIngressRule(ec2.Peer.ipv4("172.16.0.0/12"), ec2.Port.tcp(API_PORT), "Floci in-process ALB proxy");
+    } else {
+      const cloudFrontPrefixList = ec2.PrefixList.fromLookup(this, "CloudFrontOriginFacing", {
+        prefixListName: "com.amazonaws.global.cloudfront.origin-facing",
+      });
+      albSg.addIngressRule(ec2.Peer.prefixList(cloudFrontPrefixList.prefixListId), ec2.Port.tcp(80), "CloudFront origin-facing");
+    }
     apiSg.addIngressRule(albSg, ec2.Port.tcp(API_PORT), "ALB to API");
     albSg.addEgressRule(apiSg, ec2.Port.tcp(API_PORT), "ALB to API tasks");
     endpointSg.addIngressRule(apiSg, ec2.Port.tcp(443), "API tasks to endpoints");
     endpointSg.addIngressRule(workerSg, ec2.Port.tcp(443), "Worker tasks to endpoints");
 
-    // Gateway endpoints are free. S3 is also needed for ECR image layers.
-    vpc.addGatewayEndpoint("S3Endpoint", { service: ec2.GatewayVpcEndpointAwsService.S3 });
-    vpc.addGatewayEndpoint("DynamoDbEndpoint", { service: ec2.GatewayVpcEndpointAwsService.DYNAMODB });
+    if (!props.local) {
+      // Gateway endpoints are free. S3 is also needed for ECR image layers.
+      vpc.addGatewayEndpoint("S3Endpoint", { service: ec2.GatewayVpcEndpointAwsService.S3 });
+      vpc.addGatewayEndpoint("DynamoDbEndpoint", { service: ec2.GatewayVpcEndpointAwsService.DYNAMODB });
 
-    // Interface endpoints are billed per AZ per hour. singleAzEndpoints=true
-    // halves that for a sandbox, at the cost of AZ resilience.
-    const endpointSubnets: ec2.SubnetSelection = props.singleAzEndpoints
-      ? { subnetType: ec2.SubnetType.PRIVATE_ISOLATED, availabilityZones: [vpc.availabilityZones[0]] }
-      : { subnetType: ec2.SubnetType.PRIVATE_ISOLATED };
-    const interfaceEndpoints: Record<string, ec2.InterfaceVpcEndpointAwsService> = {
-      EcrApi: ec2.InterfaceVpcEndpointAwsService.ECR,
-      EcrDocker: ec2.InterfaceVpcEndpointAwsService.ECR_DOCKER,
-      Logs: ec2.InterfaceVpcEndpointAwsService.CLOUDWATCH_LOGS,
-      Sqs: ec2.InterfaceVpcEndpointAwsService.SQS,
-      SecretsManager: ec2.InterfaceVpcEndpointAwsService.SECRETS_MANAGER,
-    };
-    for (const [name, service] of Object.entries(interfaceEndpoints)) {
-      vpc.addInterfaceEndpoint(`${name}Endpoint`, {
-        service,
-        subnets: endpointSubnets,
-        securityGroups: [endpointSg],
-        open: false, // only the rules above, not the whole VPC CIDR
-        privateDnsEnabled: true,
-      });
+      // Interface endpoints are billed per AZ per hour. singleAzEndpoints=true
+      // halves that for a sandbox, at the cost of AZ resilience.
+      const endpointSubnets: ec2.SubnetSelection = props.singleAzEndpoints
+        ? { subnetType: ec2.SubnetType.PRIVATE_ISOLATED, availabilityZones: [vpc.availabilityZones[0]] }
+        : { subnetType: ec2.SubnetType.PRIVATE_ISOLATED };
+      const interfaceEndpoints: Record<string, ec2.InterfaceVpcEndpointAwsService> = {
+        EcrApi: ec2.InterfaceVpcEndpointAwsService.ECR,
+        EcrDocker: ec2.InterfaceVpcEndpointAwsService.ECR_DOCKER,
+        Logs: ec2.InterfaceVpcEndpointAwsService.CLOUDWATCH_LOGS,
+        Sqs: ec2.InterfaceVpcEndpointAwsService.SQS,
+        SecretsManager: ec2.InterfaceVpcEndpointAwsService.SECRETS_MANAGER,
+      };
+      for (const [name, service] of Object.entries(interfaceEndpoints)) {
+        vpc.addInterfaceEndpoint(`${name}Endpoint`, {
+          service,
+          subnets: endpointSubnets,
+          securityGroups: [endpointSg],
+          open: false, // only the rules above, not the whole VPC CIDR
+          privateDnsEnabled: true,
+        });
+      }
     }
 
     // ───────────────────────────── Storage ─────────────────────────────
@@ -107,7 +115,7 @@ export class PlatformStack extends cdk.Stack {
         { id: "abort-incomplete", abortIncompleteMultipartUploadAfter: cdk.Duration.days(1) },
       ],
       removalPolicy: destroy,
-      autoDeleteObjects: true,
+      autoDeleteObjects: !props.local,
     });
 
     const webBucket = new s3.Bucket(this, "WebBucket", {
@@ -115,7 +123,7 @@ export class PlatformStack extends cdk.Stack {
       encryption: s3.BucketEncryption.S3_MANAGED,
       enforceSSL: true,
       removalPolicy: destroy,
-      autoDeleteObjects: true,
+      autoDeleteObjects: !props.local,
     });
 
     const table = new dynamodb.TableV2(this, "JobsTable", {
@@ -205,13 +213,23 @@ export class PlatformStack extends cdk.Stack {
     // ───────────────────────────── ECS ─────────────────────────────
     const cluster = new ecs.Cluster(this, "Cluster", { vpc, clusterName: `${prefix}-cluster` });
     const privateSubnets: ec2.SubnetSelection = { subnetType: ec2.SubnetType.PRIVATE_ISOLATED };
-    const runtimePlatform = { cpuArchitecture: ecs.CpuArchitecture.X86_64, operatingSystemFamily: ecs.OperatingSystemFamily.LINUX };
-    const commonEnv = {
+    const runtimePlatform = {
+      cpuArchitecture: props.local && process.arch === "arm64" ? ecs.CpuArchitecture.ARM64 : ecs.CpuArchitecture.X86_64,
+      operatingSystemFamily: ecs.OperatingSystemFamily.LINUX,
+    };
+    const commonEnv: Record<string, string> = {
       BUCKET_NAME: dataBucket.bucketName,
       TABLE_NAME: table.tableName,
       QUEUE_URL: queue.queueUrl,
-      LOG_LEVEL: "info",
-      // AWS_ENDPOINT_URL is deliberately NOT set: that is what makes this "AWS mode".
+      LOG_LEVEL: props.local ? "debug" : "info",
+      ...(props.local
+        ? {
+            AWS_ENDPOINT_URL: "http://floci:4566",
+            AWS_REGION: "us-east-1",
+            AWS_ACCESS_KEY_ID: "test",
+            AWS_SECRET_ACCESS_KEY: "test",
+          }
+        : {}),
     };
 
     // API service
@@ -220,7 +238,12 @@ export class PlatformStack extends cdk.Stack {
     apiTask.addContainer("api", {
       image: ecs.ContainerImage.fromEcrRepository(props.apiRepository, props.imageTag),
       portMappings: [{ containerPort: API_PORT }],
-      environment: { ...commonEnv, PORT: String(API_PORT), DLQ_URL: dlq.queueUrl },
+      environment: {
+        ...commonEnv,
+        PORT: String(API_PORT),
+        DLQ_URL: dlq.queueUrl,
+        ...(props.local ? { AWS_PUBLIC_ENDPOINT_URL: "http://localhost:4566" } : {}),
+      },
       secrets: { ADMIN_TOKEN: ecs.Secret.fromSecretsManager(adminToken) },
       logging: ecs.LogDrivers.awsLogs({ logGroup: apiLogs, streamPrefix: "api" }),
     });
@@ -250,7 +273,12 @@ export class PlatformStack extends cdk.Stack {
     const workerTask = new ecs.FargateTaskDefinition(this, "WorkerTask", { cpu: 256, memoryLimitMiB: 512, runtimePlatform });
     workerTask.addContainer("worker", {
       image: ecs.ContainerImage.fromEcrRepository(props.workerRepository, props.imageTag),
-      environment: { ...commonEnv, MAX_RECEIVES: String(MAX_RECEIVES), WORKER_CONCURRENCY: "2" },
+      environment: {
+        ...commonEnv,
+        MAX_RECEIVES: String(MAX_RECEIVES),
+        WORKER_CONCURRENCY: "2",
+        ...(props.local ? { RETRY_BACKOFF_SECONDS: "5" } : {}),
+      },
       logging: ecs.LogDrivers.awsLogs({ logGroup: workerLogs, streamPrefix: "worker" }),
       stopTimeout: cdk.Duration.seconds(30),
     });
@@ -319,11 +347,11 @@ export class PlatformStack extends cdk.Stack {
       },
       additionalBehaviors: {
         "/api/*": {
-          origin: new origins.HttpOrigin(alb.loadBalancerDnsName, {
+          origin: new origins.HttpOrigin(props.local ? "127.0.0.1" : alb.loadBalancerDnsName, {
             protocolPolicy: cloudfront.OriginProtocolPolicy.HTTP_ONLY,
             customHeaders: { "X-Origin-Verify": originVerify.secretValue.unsafeUnwrap() },
           }),
-          viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.HTTPS_ONLY,
+          viewerProtocolPolicy: props.local ? cloudfront.ViewerProtocolPolicy.ALLOW_ALL : cloudfront.ViewerProtocolPolicy.HTTPS_ONLY,
           allowedMethods: cloudfront.AllowedMethods.ALLOW_ALL,
           cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
           originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
@@ -331,10 +359,17 @@ export class PlatformStack extends cdk.Stack {
       },
     });
 
+    const localDashboardUrl = cdk.Fn.sub("http://${DistId}.cloudfront.localhost:4566", {
+      DistId: distribution.distributionId,
+    });
+    const dashboardUrl = props.local ? localDashboardUrl : `https://${distribution.distributionDomainName}`;
+
     // The browser PUTs straight to the data bucket, from the CloudFront origin.
     dataBucket.addCorsRule({
       allowedMethods: [s3.HttpMethods.PUT],
-      allowedOrigins: [`https://${distribution.distributionDomainName}`],
+      allowedOrigins: props.local
+        ? ["http://localhost:5173", localDashboardUrl, `https://${distribution.distributionDomainName}`]
+        : [`https://${distribution.distributionDomainName}`],
       allowedHeaders: ["content-type"],
       maxAge: 3000,
     });
@@ -380,7 +415,7 @@ export class PlatformStack extends cdk.Stack {
 
     // ───────────────────────────── Outputs ─────────────────────────────
     const out = (name: string, value: string) => new cdk.CfnOutput(this, name, { value });
-    out("DashboardUrl", `https://${distribution.distributionDomainName}`);
+    out("DashboardUrl", dashboardUrl);
     out("DataBucketName", dataBucket.bucketName);
     out("JobsTableName", table.tableName);
     out("QueueUrl", queue.queueUrl);

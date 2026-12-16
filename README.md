@@ -49,6 +49,8 @@ npm run local:bootstrap   # create AWS resources in Floci (data + VPC/ALB/CF/ECS
 npm run local:apps        # build + start api (3000), worker, web (5173) in Compose
 # Or run the full stack inside Floci (ECS + ALB + CloudFront + VPC):
 npm run local:ecs
+# Or deploy the actual CDK stacks (FppFoundation + FppPlatform) into Floci:
+npm run local:cdk
 ```
 
 Open http://localhost:5173 and upload a file. In a second terminal, `npm run local:smoke` runs the full end-to-end check, including a broken file that must end up in the dead-letter queue. `npm run local:down` removes everything.

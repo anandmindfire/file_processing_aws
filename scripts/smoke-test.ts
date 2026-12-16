@@ -16,31 +16,58 @@ import { LOCAL, clientConfig } from "./local-config.js";
 
 const TIMEOUT_MS = Number(process.env.SMOKE_TIMEOUT_MS ?? 120_000);
 const OUTPUTS_PATH = path.join(import.meta.dirname, "../.build/local-outputs.json");
+const CDK_OUTPUTS_PATH = path.join(import.meta.dirname, "../cdk-outputs.json");
 
 interface LocalOutputs {
   DashboardUrl?: string;
   AlbDirectUrl?: string;
 }
 
-function readLocalOutputs(): LocalOutputs {
-  if (!fs.existsSync(OUTPUTS_PATH)) return {};
-  return JSON.parse(fs.readFileSync(OUTPUTS_PATH, "utf8")) as LocalOutputs;
+interface CdkOutputs {
+  FppPlatform?: {
+    DashboardUrl?: string;
+    DlqUrl?: string;
+  };
 }
 
-async function resolveTarget(): Promise<{ apiUrl: string; isLocal: boolean; albDirectUrl?: string }> {
+function readJson<T>(filePath: string): T | undefined {
+  if (!fs.existsSync(filePath)) return undefined;
+  return JSON.parse(fs.readFileSync(filePath, "utf8")) as T;
+}
+
+async function resolveTarget(): Promise<{ apiUrl: string; isLocal: boolean; albDirectUrl?: string; dlqUrl?: string }> {
+  const cdkOutputs = readJson<CdkOutputs>(CDK_OUTPUTS_PATH);
+  const localOutputs = readJson<LocalOutputs>(OUTPUTS_PATH);
+  const cdkDlq = cdkOutputs?.FppPlatform?.DlqUrl?.replace("http://floci:4566", LOCAL.hostEndpoint);
+
   if (process.env.API_URL) {
     const isLocal = process.env.API_URL.includes("localhost") || process.env.API_URL.includes("127.0.0.1");
-    return { apiUrl: process.env.API_URL, isLocal, ...(isLocal ? { albDirectUrl: LOCAL.albDirectUrl } : {}) };
+    return {
+      apiUrl: process.env.API_URL,
+      isLocal,
+      ...(isLocal ? { albDirectUrl: LOCAL.albDirectUrl, dlqUrl: process.env.DLQ_URL ?? cdkDlq } : {}),
+    };
   }
   try {
     const res = await fetch(`${LOCAL.apiUrl}/health`, { signal: AbortSignal.timeout(1500) });
     if (res.ok) return { apiUrl: LOCAL.apiUrl, isLocal: true };
   } catch {
-    // Compose API not running; fall back to Floci CloudFront if bootstrapped.
+    // Compose API not running; fall back to Floci CloudFront (CDK or local:ecs).
   }
-  const outputs = readLocalOutputs();
-  if (outputs.DashboardUrl) {
-    return { apiUrl: outputs.DashboardUrl, isLocal: true, albDirectUrl: outputs.AlbDirectUrl ?? LOCAL.albDirectUrl };
+  if (cdkOutputs?.FppPlatform?.DashboardUrl) {
+    return {
+      apiUrl: cdkOutputs.FppPlatform.DashboardUrl,
+      isLocal: true,
+      albDirectUrl: LOCAL.albDirectUrl,
+      dlqUrl: cdkDlq,
+    };
+  }
+  if (localOutputs?.DashboardUrl) {
+    return {
+      apiUrl: localOutputs.DashboardUrl,
+      isLocal: true,
+      albDirectUrl: localOutputs.AlbDirectUrl ?? LOCAL.albDirectUrl,
+    };
   }
   return { apiUrl: LOCAL.apiUrl, isLocal: true };
 }
@@ -126,7 +153,7 @@ for (const name of ["photo.png", "photo.jpg", "report.pdf"]) {
 
   if (target.isLocal) {
     const sqs = new SQSClient(clientConfig);
-    const dlqUrl = `${LOCAL.hostEndpoint}/${LOCAL.account}/${LOCAL.dlq}`;
+    const dlqUrl = target.dlqUrl ?? `${LOCAL.hostEndpoint}/${LOCAL.account}/${LOCAL.dlq}`;
     let inDlq = 0;
     for (let i = 0; i < 15 && inDlq === 0; i++) {
       await new Promise((r) => setTimeout(r, 2000));
