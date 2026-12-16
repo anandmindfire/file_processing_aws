@@ -1,0 +1,54 @@
+{
+  "name": "file-processing-platform",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Upload, process and download files: S3 + EventBridge + Lambda + SQS + ECS Fargate + DynamoDB",
+  "workspaces": [
+    "packages/shared",
+    "services/api",
+    "services/worker",
+    "services/ingest-lambda",
+    "apps/web",
+    "infra/cdk"
+  ],
+  "scripts": {
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "build": "npm run build --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "local:up": "docker compose -f infra/local/docker-compose.yml up -d floci",
+    "local:bootstrap": "tsx scripts/local-bootstrap.ts",
+    "local:apps": "docker compose -f infra/local/docker-compose.yml up --build api worker web",
+    "local:ecs": "tsx scripts/local-ecs.ts",
+    "local:down": "tsx scripts/local-down.ts",
+    "local:smoke": "tsx scripts/smoke-test.ts",
+    "samples": "tsx scripts/make-samples.ts",
+    "aws:deploy": "bash scripts/deploy.sh",
+    "aws:destroy": "cd infra/cdk && npx cdk destroy --all",
+    "trace": "bash scripts/trace-job.sh"
+  },
+  "devDependencies": {
+    "@aws-sdk/client-cloudfront": "^3.1191.0",
+    "@aws-sdk/client-cloudwatch-logs": "^3.1191.0",
+    "@aws-sdk/client-dynamodb": "^3.1191.0",
+    "@aws-sdk/client-ec2": "^3.1191.0",
+    "@aws-sdk/client-ecs": "^3.1191.0",
+    "@aws-sdk/client-elastic-load-balancing-v2": "^3.1191.0",
+    "@aws-sdk/client-eventbridge": "^3.1191.0",
+    "@aws-sdk/client-iam": "^3.1191.0",
+    "@aws-sdk/client-lambda": "^3.1191.0",
+    "@aws-sdk/client-s3": "^3.1191.0",
+    "@aws-sdk/client-secrets-manager": "^3.1191.0",
+    "@aws-sdk/client-sqs": "^3.1191.0",
+    "@types/node": "^22.20.8",
+    "adm-zip": "^0.6.1",
+    "esbuild": "^0.28.2",
+    "pdf-lib": "^1.17.1",
+    "sharp": "^0.35.6",
+    "tsx": "^4.23.16",
+    "typescript": "~5.9.3"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "type": "module"
+}

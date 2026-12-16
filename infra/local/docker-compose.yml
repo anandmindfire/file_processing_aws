@@ -1,0 +1,83 @@
+# Local stack: Floci (AWS emulator) + API + worker + web.
+#
+#   npm run local:up          # start Floci only
+#   npm run local:bootstrap   # create AWS resources in Floci (data + VPC/ALB/CF/ECS)
+#   npm run local:apps        # run api, worker, web in Compose (Vite HMR on :5173)
+#   npm run local:ecs         # run api + worker on Floci ECS behind ALB + CloudFront
+#
+# Every app container talks to Floci at http://floci:4566 via AWS_ENDPOINT_URL.
+# On AWS that variable is simply absent. Nothing else changes.
+name: fpp
+
+x-aws-local: &aws-local
+  AWS_ENDPOINT_URL: http://floci:4566
+  AWS_REGION: us-east-1
+  AWS_ACCESS_KEY_ID: test
+  AWS_SECRET_ACCESS_KEY: test
+  BUCKET_NAME: fpp-local-data
+  TABLE_NAME: fpp-local-jobs
+  QUEUE_URL: http://floci:4566/000000000000/fpp-local-jobs
+  LOG_LEVEL: debug
+
+services:
+  floci:
+    image: floci/floci:2.7.0
+    ports:
+      - "127.0.0.1:4566:4566"
+      # Exposes Floci's ELBv2 HTTP listener (port 80) for direct ALB checks (expects 403 without X-Origin-Verify).
+      - "127.0.0.1:4580:80"
+    volumes:
+      # Lets Floci run Lambda and ECS tasks in real containers.
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      # Hostname Floci advertises to the containers it starts (it injects
+      # AWS_ENDPOINT_URL into the Lambda container for us).
+      FLOCI_HOSTNAME: floci
+      # Put Lambda and ECS task containers on the same network so they can reach Floci.
+      FLOCI_SERVICES_LAMBDA_DOCKER_NETWORK: fpp-net
+      FLOCI_SERVICES_ECS_DOCKER_NETWORK: fpp-net
+      # Allow CloudFront's /api/* custom origin to forward to Floci's in-process ALB listener.
+      FLOCI_SERVICES_CLOUDFRONT_ALLOWED_PRIVATE_ORIGIN_HOSTS: 127.0.0.1,localhost,floci
+      # Enforce VPC security group ingress/egress rules with nftables on ECS awsvpc tasks.
+      FLOCI_NETWORK_SECURITY_GROUP_ENFORCEMENT_ENABLED: ${FLOCI_SG_ENFORCEMENT:-true}
+    networks: [fpp-net]
+
+  api:
+    image: fpp-api:latest
+    build: { context: ../.., dockerfile: services/api/Dockerfile }
+    depends_on: [floci]
+    environment:
+      <<: *aws-local
+      PORT: "3000"
+      # Presigned URLs are opened by your browser, which sees localhost, not "floci".
+      AWS_PUBLIC_ENDPOINT_URL: http://localhost:4566
+      DLQ_URL: http://floci:4566/000000000000/fpp-local-jobs-dlq
+      # On AWS this comes from Secrets Manager via ecs.Secret.
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-local-admin-token}
+    ports: ["127.0.0.1:3000:3000"]
+    networks: [fpp-net]
+
+  worker:
+    image: fpp-worker:latest
+    build: { context: ../.., dockerfile: services/worker/Dockerfile }
+    depends_on: [floci]
+    environment:
+      <<: *aws-local
+      MAX_RECEIVES: "3"
+      # Short backoff so a broken file reaches the DLQ in well under a minute.
+      RETRY_BACKOFF_SECONDS: "5"
+    networks: [fpp-net]
+
+  web:
+    build: { context: ../.., dockerfile: apps/web/Dockerfile.dev }
+    depends_on: [api]
+    environment:
+      VITE_API_PROXY_TARGET: http://api:3000
+    ports: ["127.0.0.1:5173:5173"]
+    volumes:
+      - ../../apps/web/src:/repo/apps/web/src
+    networks: [fpp-net]
+
+networks:
+  fpp-net:
+    name: fpp-net

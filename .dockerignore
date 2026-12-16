@@ -1,0 +1,7 @@
+**/node_modules
+**/dist
+**/cdk.out
+**/.build
+.git
+docs
+samples

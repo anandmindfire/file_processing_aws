@@ -1,0 +1,20 @@
+{
+  "name": "@fpp/worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "esbuild src/index.ts --bundle --platform=node --target=node22 --format=cjs --sourcemap --external:sharp --outfile=dist/index.cjs",
+    "start": "node --enable-source-maps dist/index.cjs",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --import tsx --test src/**/*.test.ts"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.1191.0",
+    "@aws-sdk/client-sqs": "^3.1191.0",
+    "@fpp/shared": "*",
+    "pdf-lib": "^1.17.1",
+    "sharp": "^0.35.6"
+  }
+}

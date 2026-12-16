@@ -1,0 +1,36 @@
+/** Names shared by the local scripts. Must match infra/local/docker-compose.yml. */
+export const LOCAL = {
+  region: "us-east-1",
+  account: "000000000000",
+  hostEndpoint: process.env.AWS_ENDPOINT_URL ?? "http://localhost:4566",
+  containerEndpoint: "http://floci:4566",
+  bucket: "fpp-local-data",
+  webBucket: "fpp-local-web",
+  table: "fpp-local-jobs",
+  queue: "fpp-local-jobs",
+  dlq: "fpp-local-jobs-dlq",
+  functionName: "fpp-local-ingest",
+  ruleName: "fpp-local-upload-created",
+  adminSecret: "fpp-local/admin-token",
+  originVerifySecret: "fpp-local/origin-verify",
+  vpcName: "fpp-local-vpc",
+  albName: "fpp-local-alb",
+  albDirectUrl: process.env.ALB_URL ?? "http://localhost:4580",
+  targetGroupName: "fpp-local-api-tg",
+  oacName: "fpp-local-oac",
+  spaFunctionName: "fpp-local-spa-rewrite",
+  distributionComment: "fpp-local dashboard + API",
+  clusterName: "fpp-local-cluster",
+  apiServiceName: "fpp-local-api",
+  workerServiceName: "fpp-local-worker",
+  apiLogGroup: "/ecs/fpp-local-api",
+  workerLogGroup: "/ecs/fpp-local-worker",
+  apiUrl: process.env.API_URL ?? "http://localhost:3000",
+  maxReceives: 3,
+};
+
+export const clientConfig = {
+  region: LOCAL.region,
+  endpoint: LOCAL.hostEndpoint,
+  credentials: { accessKeyId: "test", secretAccessKey: "test" },
+};

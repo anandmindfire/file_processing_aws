@@ -1,0 +1,13 @@
+node_modules/
+dist/
+cdk.out/
+.build/
+*.zip
+.env
+.env.local
+samples/*.png
+samples/*.jpg
+samples/*.pdf
+!samples/README.md
+.DS_Store
+cdk-outputs.json
