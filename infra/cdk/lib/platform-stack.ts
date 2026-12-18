@@ -34,6 +34,10 @@ export interface PlatformStackProps extends cdk.StackProps {
   alertEmail?: string;
   singleAzEndpoints: boolean;
   local?: boolean;
+  skipCloudFront?: boolean;
+  domainName?: string;
+  apiDomainName?: string;
+  acmCertificateArn?: string;
   apiRepository: ecr.IRepository;
   workerRepository: ecr.IRepository;
 }
@@ -56,7 +60,15 @@ export class PlatformStack extends cdk.Stack {
       ],
     });
 
-    const albSg = new ec2.SecurityGroup(this, "AlbSg", { vpc, description: "ALB: HTTP from CloudFront only", allowAllOutbound: false });
+    const albSg = new ec2.SecurityGroup(this, "AlbSg", {
+      vpc,
+      description: props.skipCloudFront
+        ? props.acmCertificateArn
+          ? "ALB: HTTP/HTTPS direct"
+          : "ALB: HTTP direct"
+        : "ALB: HTTP from CloudFront only",
+      allowAllOutbound: false,
+    });
     const apiSg = new ec2.SecurityGroup(this, "ApiSg", { vpc, description: "API tasks: container port from the ALB only" });
     const workerSg = new ec2.SecurityGroup(this, "WorkerSg", { vpc, description: "Worker tasks: no inbound" });
     const endpointSg = new ec2.SecurityGroup(this, "EndpointSg", { vpc, description: "Interface endpoints: 443 from tasks", allowAllOutbound: false });
@@ -64,6 +76,11 @@ export class PlatformStack extends cdk.Stack {
     if (props.local) {
       albSg.addIngressRule(ec2.Peer.anyIpv4(), ec2.Port.tcp(80), "Local HTTP (X-Origin-Verify enforced)");
       apiSg.addIngressRule(ec2.Peer.ipv4("172.16.0.0/12"), ec2.Port.tcp(API_PORT), "Floci in-process ALB proxy");
+    } else if (props.skipCloudFront) {
+      albSg.addIngressRule(ec2.Peer.anyIpv4(), ec2.Port.tcp(80), "Direct HTTP (CloudFront skipped)");
+      if (props.acmCertificateArn) {
+        albSg.addIngressRule(ec2.Peer.anyIpv4(), ec2.Port.tcp(443), "Direct HTTPS (ACM cert)");
+      }
     } else {
       const cloudFrontPrefixList = ec2.PrefixList.fromLookup(this, "CloudFrontOriginFacing", {
         prefixListName: "com.amazonaws.global.cloudfront.origin-facing",
@@ -118,13 +135,15 @@ export class PlatformStack extends cdk.Stack {
       autoDeleteObjects: !props.local,
     });
 
-    const webBucket = new s3.Bucket(this, "WebBucket", {
-      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
-      encryption: s3.BucketEncryption.S3_MANAGED,
-      enforceSSL: true,
-      removalPolicy: destroy,
-      autoDeleteObjects: !props.local,
-    });
+    const webBucket = props.skipCloudFront
+      ? undefined
+      : new s3.Bucket(this, "WebBucket", {
+          blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+          encryption: s3.BucketEncryption.S3_MANAGED,
+          enforceSSL: true,
+          removalPolicy: destroy,
+          autoDeleteObjects: !props.local,
+        });
 
     const table = new dynamodb.TableV2(this, "JobsTable", {
       partitionKey: { name: "pk", type: dynamodb.AttributeType.STRING },
@@ -162,11 +181,13 @@ export class PlatformStack extends cdk.Stack {
     });
     // Shared secret CloudFront adds to every /api request; the ALB rejects
     // requests without it (the prefix list alone allows ANY distribution).
-    const originVerify = new secretsmanager.Secret(this, "OriginVerify", {
-      description: "X-Origin-Verify header value, CloudFront -> ALB",
-      generateSecretString: { passwordLength: 32, excludePunctuation: true },
-      removalPolicy: destroy,
-    });
+    const originVerify = props.skipCloudFront
+      ? undefined
+      : new secretsmanager.Secret(this, "OriginVerify", {
+          description: "X-Origin-Verify header value, CloudFront -> ALB",
+          generateSecretString: { passwordLength: 32, excludePunctuation: true },
+          removalPolicy: destroy,
+        });
 
     // ─────────────────────── Ingest Lambda + EventBridge ───────────────────────
     const lambdaLogs = new logs.LogGroup(this, "IngestLogs", { retention: logs.RetentionDays.ONE_WEEK, removalPolicy: destroy });
@@ -306,11 +327,6 @@ export class PlatformStack extends cdk.Stack {
       vpcSubnets: { subnetType: ec2.SubnetType.PUBLIC },
       securityGroup: albSg,
     });
-    const listener = alb.addListener("Http", {
-      port: 80,
-      open: false, // ingress comes only from the CloudFront prefix-list rule
-      defaultAction: elbv2.ListenerAction.fixedResponse(403, { contentType: "text/plain", messageBody: "Forbidden" }),
-    });
     const apiTargets = new elbv2.ApplicationTargetGroup(this, "ApiTargets", {
       vpc,
       port: API_PORT,
@@ -320,70 +336,146 @@ export class PlatformStack extends cdk.Stack {
       healthCheck: { path: "/health", healthyHttpCodes: "200", interval: cdk.Duration.seconds(15) },
       deregistrationDelay: cdk.Duration.seconds(15),
     });
-    listener.addAction("FromCloudFront", {
-      priority: 10,
-      conditions: [elbv2.ListenerCondition.httpHeader("X-Origin-Verify", [originVerify.secretValue.unsafeUnwrap()])],
-      action: elbv2.ListenerAction.forward([apiTargets]),
-    });
 
-    // ───────────────────────────── CloudFront ─────────────────────────────
-    // SPA routing on the default (S3) behaviour only, so API 404s stay JSON.
-    const spaRewrite = new cloudfront.Function(this, "SpaRewrite", {
-      runtime: cloudfront.FunctionRuntime.JS_2_0,
-      code: cloudfront.FunctionCode.fromInline(
-        "function handler(event){var r=event.request;if(r.uri.indexOf('.')===-1){r.uri='/index.html';}return r;}",
-      ),
-    });
+    const customDomains = (props.domainName ?? "")
+      .split(",")
+      .map((d) => d.trim())
+      .filter(Boolean);
+    const apiDomains = (props.apiDomainName ?? "")
+      .split(",")
+      .map((d) => d.trim())
+      .filter(Boolean);
 
-    const distribution = new cloudfront.Distribution(this, "Distribution", {
-      comment: `${prefix} dashboard + API`,
-      defaultRootObject: "index.html",
-      priceClass: cloudfront.PriceClass.PRICE_CLASS_100,
-      defaultBehavior: {
-        origin: origins.S3BucketOrigin.withOriginAccessControl(webBucket),
-        viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
-        cachePolicy: cloudfront.CachePolicy.CACHING_OPTIMIZED,
-        functionAssociations: [{ function: spaRewrite, eventType: cloudfront.FunctionEventType.VIEWER_REQUEST }],
-      },
-      additionalBehaviors: {
-        "/api/*": {
-          origin: new origins.HttpOrigin(props.local ? "127.0.0.1" : alb.loadBalancerDnsName, {
-            protocolPolicy: cloudfront.OriginProtocolPolicy.HTTP_ONLY,
-            customHeaders: { "X-Origin-Verify": originVerify.secretValue.unsafeUnwrap() },
+    const addApiOnlyRules = (listener: elbv2.ApplicationListener) => {
+      if (apiDomains.length === 0) return;
+      listener.addAction("ApiDomainRoutes", {
+        priority: 10,
+        conditions: [
+          elbv2.ListenerCondition.hostHeaders(apiDomains),
+          elbv2.ListenerCondition.pathPatterns(["/api/*", "/api", "/health"]),
+        ],
+        action: elbv2.ListenerAction.forward([apiTargets]),
+      });
+      listener.addAction("ApiDomainNoDashboard", {
+        priority: 20,
+        conditions: [elbv2.ListenerCondition.hostHeaders(apiDomains)],
+        action: elbv2.ListenerAction.fixedResponse(404, {
+          contentType: "application/json",
+          messageBody: JSON.stringify({ error: "not_found", message: "Route not found" }),
+        }),
+      });
+    };
+
+    let dashboardUrl: string;
+    if (props.skipCloudFront) {
+      if (props.acmCertificateArn) {
+        const httpsListener = alb.addListener("Https", {
+          port: 443,
+          open: false,
+          certificates: [elbv2.ListenerCertificate.fromArn(props.acmCertificateArn)],
+          defaultAction: elbv2.ListenerAction.forward([apiTargets]),
+        });
+        addApiOnlyRules(httpsListener);
+        alb.addListener("Http", {
+          port: 80,
+          open: false,
+          defaultAction: elbv2.ListenerAction.redirect({
+            protocol: "HTTPS",
+            port: "443",
+            permanent: true,
           }),
-          viewerProtocolPolicy: props.local ? cloudfront.ViewerProtocolPolicy.ALLOW_ALL : cloudfront.ViewerProtocolPolicy.HTTPS_ONLY,
-          allowedMethods: cloudfront.AllowedMethods.ALLOW_ALL,
-          cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
-          originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
-        },
-      },
-    });
-
-    const localDashboardUrl = cdk.Fn.sub("http://${DistId}.cloudfront.localhost:4566", {
-      DistId: distribution.distributionId,
-    });
-    const dashboardUrl = props.local ? localDashboardUrl : `https://${distribution.distributionDomainName}`;
-
-    // The browser PUTs straight to the data bucket, from the CloudFront origin.
-    dataBucket.addCorsRule({
-      allowedMethods: [s3.HttpMethods.PUT],
-      allowedOrigins: props.local
-        ? ["http://localhost:5173", localDashboardUrl, `https://${distribution.distributionDomainName}`]
-        : [`https://${distribution.distributionDomainName}`],
-      allowedHeaders: ["content-type"],
-      maxAge: 3000,
-    });
-
-    const webDist = path.join(REPO_ROOT, "apps/web/dist");
-    if (fs.existsSync(path.join(webDist, "index.html"))) {
-      new s3deploy.BucketDeployment(this, "DeployWeb", {
-        sources: [s3deploy.Source.asset(webDist)],
-        destinationBucket: webBucket,
-        distribution,
-        distributionPaths: ["/*"],
+        });
+        dashboardUrl = customDomains[0] ? `https://${customDomains[0]}` : `https://${alb.loadBalancerDnsName}`;
+      } else {
+        const httpListener = alb.addListener("Http", {
+          port: 80,
+          open: false,
+          defaultAction: elbv2.ListenerAction.forward([apiTargets]),
+        });
+        addApiOnlyRules(httpListener);
+        dashboardUrl = customDomains[0] ? `http://${customDomains[0]}` : `http://${alb.loadBalancerDnsName}`;
+      }
+      dataBucket.addCorsRule({
+        allowedMethods: [s3.HttpMethods.PUT, s3.HttpMethods.GET],
+        allowedOrigins: [
+          "http://localhost:5173",
+          `http://${alb.loadBalancerDnsName}`,
+          ...customDomains.flatMap((d) => [`https://${d}`, `http://${d}`]),
+        ],
+        allowedHeaders: ["content-type"],
+        maxAge: 3000,
       });
     } else {
-      cdk.Annotations.of(this).addWarning("apps/web/dist not found: run `npm run build -w apps/web` before deploying.");
+      const listener = alb.addListener("Http", {
+        port: 80,
+        open: false, // ingress comes only from the CloudFront prefix-list rule
+        defaultAction: elbv2.ListenerAction.fixedResponse(403, { contentType: "text/plain", messageBody: "Forbidden" }),
+      });
+      listener.addAction("FromCloudFront", {
+        priority: 10,
+        conditions: [elbv2.ListenerCondition.httpHeader("X-Origin-Verify", [originVerify!.secretValue.unsafeUnwrap()])],
+        action: elbv2.ListenerAction.forward([apiTargets]),
+      });
+
+      // ───────────────────────────── CloudFront ─────────────────────────────
+      // SPA routing on the default (S3) behaviour only, so API 404s stay JSON.
+      const spaRewrite = new cloudfront.Function(this, "SpaRewrite", {
+        runtime: cloudfront.FunctionRuntime.JS_2_0,
+        code: cloudfront.FunctionCode.fromInline(
+          "function handler(event){var r=event.request;if(r.uri.indexOf('.')===-1){r.uri='/index.html';}return r;}",
+        ),
+      });
+
+      const distribution = new cloudfront.Distribution(this, "Distribution", {
+        comment: `${prefix} dashboard + API`,
+        defaultRootObject: "index.html",
+        priceClass: cloudfront.PriceClass.PRICE_CLASS_100,
+        defaultBehavior: {
+          origin: origins.S3BucketOrigin.withOriginAccessControl(webBucket!),
+          viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+          cachePolicy: cloudfront.CachePolicy.CACHING_OPTIMIZED,
+          functionAssociations: [{ function: spaRewrite, eventType: cloudfront.FunctionEventType.VIEWER_REQUEST }],
+        },
+        additionalBehaviors: {
+          "/api/*": {
+            origin: new origins.HttpOrigin(props.local ? "127.0.0.1" : alb.loadBalancerDnsName, {
+              protocolPolicy: cloudfront.OriginProtocolPolicy.HTTP_ONLY,
+              customHeaders: { "X-Origin-Verify": originVerify!.secretValue.unsafeUnwrap() },
+            }),
+            viewerProtocolPolicy: props.local ? cloudfront.ViewerProtocolPolicy.ALLOW_ALL : cloudfront.ViewerProtocolPolicy.HTTPS_ONLY,
+            allowedMethods: cloudfront.AllowedMethods.ALLOW_ALL,
+            cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
+            originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
+          },
+        },
+      });
+
+      const localDashboardUrl = cdk.Fn.sub("http://${DistId}.cloudfront.localhost:4566", {
+        DistId: distribution.distributionId,
+      });
+      dashboardUrl = props.local ? localDashboardUrl : `https://${distribution.distributionDomainName}`;
+
+      // The browser PUTs straight to the data bucket, from the CloudFront origin.
+      dataBucket.addCorsRule({
+        allowedMethods: [s3.HttpMethods.PUT],
+        allowedOrigins: props.local
+          ? ["http://localhost:5173", localDashboardUrl, `https://${distribution.distributionDomainName}`]
+          : [`https://${distribution.distributionDomainName}`],
+        allowedHeaders: ["content-type"],
+        maxAge: 3000,
+      });
+
+      const webDist = path.join(REPO_ROOT, "apps/web/dist");
+      if (fs.existsSync(path.join(webDist, "index.html"))) {
+        new s3deploy.BucketDeployment(this, "DeployWeb", {
+          sources: [s3deploy.Source.asset(webDist)],
+          destinationBucket: webBucket!,
+          distribution,
+          distributionPaths: ["/*"],
+        });
+      } else {
+        cdk.Annotations.of(this).addWarning("apps/web/dist not found: run `npm run build -w apps/web` before deploying.");
+      }
     }
 
     // ───────────────────────────── Alarms ─────────────────────────────
@@ -416,6 +508,10 @@ export class PlatformStack extends cdk.Stack {
     // ───────────────────────────── Outputs ─────────────────────────────
     const out = (name: string, value: string) => new cdk.CfnOutput(this, name, { value });
     out("DashboardUrl", dashboardUrl);
+    if (props.skipCloudFront && apiDomains[0]) {
+      out("ApiUrl", `${props.acmCertificateArn ? "https" : "http"}://${apiDomains[0]}`);
+    }
+    out("AlbDnsName", alb.loadBalancerDnsName);
     out("DataBucketName", dataBucket.bucketName);
     out("JobsTableName", table.tableName);
     out("QueueUrl", queue.queueUrl);

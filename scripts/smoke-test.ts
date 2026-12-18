@@ -111,10 +111,13 @@ const check = (ok: boolean, label: string) => {
   if (!ok) process.exitCode = 1;
 };
 
-if (API.includes("cloudfront.localhost") || !target.isLocal) {
+if (API.includes("cloudfront.localhost") || API.includes("cloudfront.net")) {
   const webRes = await fetch(`${API}/`);
   const html = await webRes.text();
   check(webRes.ok && html.includes("<div id=\"root\">"), "CloudFront serves web dashboard from S3 (OAC)");
+} else if (!target.isLocal) {
+  const healthRes = await fetch(`${API}/health`);
+  check(healthRes.ok, `ALB health endpoint responds (${healthRes.status})`);
 }
 if (target.albDirectUrl && API.includes("cloudfront.localhost")) {
   const albRes = await fetch(`${target.albDirectUrl}/api/jobs`);

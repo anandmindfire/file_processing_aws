@@ -27,6 +27,10 @@ const alertEmail: string | undefined = app.node.tryGetContext("alertEmail");
 const imageTag: string = app.node.tryGetContext("imageTag") ?? "latest";
 const monthlyBudgetUsd = Number(app.node.tryGetContext("monthlyBudgetUsd") ?? 20);
 const singleAzEndpoints = String(app.node.tryGetContext("singleAzEndpoints")) === "true";
+const skipCloudFront = String(app.node.tryGetContext("skipCloudFront")) === "true";
+const domainName: string | undefined = app.node.tryGetContext("domainName");
+const apiDomainName: string | undefined = app.node.tryGetContext("apiDomainName");
+const acmCertificateArn: string | undefined = app.node.tryGetContext("acmCertificateArn");
 
 const foundation = new FoundationStack(app, "FppFoundation", { env, prefix, alertEmail, monthlyBudgetUsd });
 
@@ -37,6 +41,10 @@ const platform = new PlatformStack(app, "FppPlatform", {
   imageTag,
   singleAzEndpoints,
   local,
+  skipCloudFront,
+  domainName,
+  apiDomainName,
+  acmCertificateArn,
   apiRepository: foundation.apiRepository,
   workerRepository: foundation.workerRepository,
 });
